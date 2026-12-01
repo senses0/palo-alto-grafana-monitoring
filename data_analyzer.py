@@ -644,6 +644,42 @@ class ComprehensiveDataAnalyzer:
                         proposal.notes.append('Useful for detecting core imbalance or hot cores')
                         proposal.notes.append('Alert on individual core >90% or imbalance >50% between cores')
                         self.proposals.append(proposal)
+            
+            # Master Key Properties
+            if data.get('masterkey'):
+                mkey = data['masterkey']
+                hostname = data.get('system_info', {}).get('system', {}).get('hostname', firewall_name)
+                
+                proposal = InfluxDBSchemaProposal(
+                    'palo_alto_masterkey',
+                    'Master key expiry, reminder, and default-key status',
+                    'system'
+                )
+                proposal.add_tag('hostname', hostname)
+                
+                # Example values are typed as the converter emits them, since PAN-OS 11.x reports 0 for unset values
+                proposal.add_field('is_default_mkey', mkey.get('is-default-mkey') == 'yes', '', 'Default (publicly known) master key in use')
+                proposal.add_field('on_hsm', mkey.get('on-hsm') == 'yes', '', 'Master key stored on an HSM')
+                proposal.add_field('expiry_configured', mkey.get('expire-at') not in (None, '', 0, '0'), '', 'Master key has an expiry date set')
+                proposal.add_field('expire_at', str(mkey.get('expire-at')), '', 'Expiry date (firewall local time)')
+                proposal.add_field('remind_at', str(mkey.get('remind-at')), '', 'Reminder date (firewall local time)')
+                proposal.add_field('changed_at', str(mkey.get('changed-at')), '', 'Last master key change (firewall local time)')
+                proposal.add_field('seconds_to_expiry', int(mkey.get('seconds-to-expiry') or 0), 's', 'Seconds until expiry')
+                proposal.add_field('hours_to_expiry', int(mkey.get('hours-to-expiry') or 0), 'h', 'Hours until expiry')
+                proposal.add_field('days_to_expiry', round(int(mkey.get('seconds-to-expiry') or 0) / 86400, 2), 'd', 'Days until expiry')
+                proposal.add_field('seconds_to_reminder', int(mkey.get('seconds-to-reminder') or 0), 's', 'Seconds until reminder')
+                proposal.add_field('hours_to_reminder', int(mkey.get('hours-to-reminder') or 0), 'h', 'Hours until reminder')
+                proposal.add_field('auto_renew_hours', 0, 'h', 'Auto-renew interval in hours (0 = disabled)')
+                proposal.add_field('auto_renew_enabled', False, '', 'Auto-renew enabled')
+                
+                proposal.update_frequency = 'frequently (every collection)'
+                proposal.cardinality = 'low'
+                proposal.data_points_per_collection = 1
+                proposal.notes.append('PAN-OS 11.x with the default master key reports 0 for all expiry/reminder values')
+                proposal.notes.append('Expiry and reminder fields are only written when an expiry is configured')
+                proposal.notes.append('auto-renew-mkey is 0 on 11.x and a duration string ("600 days 1 hours") on 12.x; normalised to hours')
+                proposal.notes.append('Alert when is_default_mkey is true or days_to_expiry < 30')
+                self.proposals.append(proposal)
     
     # ==================== ENVIRONMENTAL MODULE ====================
     

@@ -90,6 +90,7 @@ stats_collection:
         environmental: true
         hardware_info: false  # A special command for hardware info doesn't seem to exist as of now
         extended_cpu: true  # Per-core CPU statistics and resource monitor data
+        masterkey: true  # Master key expiry/default-key status (show system masterkey-properties)
     
     global_protect:
       enabled: true

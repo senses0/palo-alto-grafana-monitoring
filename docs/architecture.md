@@ -426,7 +426,7 @@ flowchart LR
     end
     
     subgraph "Statistics Layer"
-        SYS[SystemStats<br/>13 system + 4 environmental]
+        SYS[SystemStats<br/>14 system + 4 environmental]
         IFACE[InterfaceStats<br/>4 measurements]
         ROUTE[RoutingStats<br/>4 measurements]
         COUNT[GlobalCounters<br/>10 categories]
@@ -511,7 +511,7 @@ flowchart LR
 | `GlobalCounters` | Threat & traffic | Session, packet, threat counters |
 | `GlobalProtectStats` | VPN users | Gateway and portal statistics |
 | `VpnTunnelStats` | IPSec tunnels | Tunnel status and flows |
-| `InfluxDB Converter` | Time-series format | 42 measurements, proper tagging |
+| `InfluxDB Converter` | Time-series format | 43 measurements, proper tagging |
 
 ---
 
@@ -519,7 +519,7 @@ flowchart LR
 
 The system collects **42 distinct measurements** across 6 categories (plus 2 optional routing fallback measurements):
 
-### System Module (13 measurements)
+### System Module (14 measurements)
 - System Identity
 - System Uptime
 - Content Versions
@@ -533,6 +533,7 @@ The system collects **42 distinct measurements** across 6 categories (plus 2 opt
 - HA Status
 - CPU Dataplane Tasks
 - CPU Dataplane Cores (per-core statistics)
+- Master Key (expiry and default-key status)
 
 ### Environmental Module (4 measurements)
 **Note:** Environmental data is collected by `SystemStats` but converted separately.

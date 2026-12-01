@@ -87,3 +87,52 @@ class TestSystemStats:
         assert '_uptime_seconds' in system_info['system']
         assert system_info['system']['_uptime_seconds'] == 1634589  # 18 days, 22:03:09 in seconds
         assert system_info['system']['uptime'] == '18 days, 22:03:09'  # Original preserved
+    
+    def _run_masterkey_only(self, enabled: bool = True):
+        """Run get_system_data with only the masterkey collection enabled."""
+        self.mock_client.multi_firewall_mode = False
+        self.mock_client.firewall_name = 'test-firewall'
+        self.mock_client.host = '192.168.1.1'
+        self.mock_client.execute_on_all_firewalls = lambda func: func(self.mock_client)
+        
+        def is_enabled(module, collection, firewall_name=None):
+            return enabled and collection == 'masterkey'
+        
+        with patch.object(self.system_stats.stats_config, 'is_collection_enabled', side_effect=is_enabled):
+            return self.system_stats.get_system_data()
+    
+    def test_get_system_data_collects_masterkey(self):
+        """Master key properties are queried and stored under 'masterkey'."""
+        self.mock_client.execute_operational_command.return_value = {
+            'result': {
+                'expire-at': '2029/01/05 08:58:31',
+                'hours-to-expiry': '18376',
+                'auto-renew-mkey': '600 days 1 hours ',
+                'is-default-mkey': 'no'
+            }
+        }
+        
+        result = self._run_masterkey_only()
+        
+        self.mock_client.execute_operational_command.assert_called_once_with(
+            '<show><system><masterkey-properties></masterkey-properties></system></show>'
+        )
+        assert result['masterkey']['expire-at'] == '2029/01/05 08:58:31'
+        assert result['masterkey']['hours-to-expiry'] == 18376
+        assert result['masterkey']['auto-renew-mkey'] == '600 days 1 hours '
+        assert result['masterkey']['is-default-mkey'] == 'no'
+    
+    def test_get_system_data_masterkey_disabled(self):
+        """Master key is not queried when the collection is disabled."""
+        result = self._run_masterkey_only(enabled=False)
+        
+        self.mock_client.execute_operational_command.assert_not_called()
+        assert 'masterkey' not in result
+    
+    def test_get_system_data_masterkey_error(self):
+        """A failed master key query results in an empty dict."""
+        self.mock_client.execute_operational_command.side_effect = Exception('boom')
+        
+        result = self._run_masterkey_only()
+        
+        assert result['masterkey'] == {}

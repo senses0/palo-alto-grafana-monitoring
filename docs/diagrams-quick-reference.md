@@ -155,11 +155,11 @@ mindmap
 
 ## Stats Module Coverage
 
-**Note:** For detailed measurement specifications, see `docs/influxdb_measurements.md` (42 measurements total).
+**Note:** For detailed measurement specifications, see `docs/influxdb_measurements.md` (43 measurements total).
 
 ```mermaid
 graph TB
-    subgraph System[System Stats - 13 measurements]
+    subgraph System[System Stats - 14 measurements]
         S1[Identity]
         S2[Uptime]
         S3[Content Versions]
@@ -173,6 +173,7 @@ graph TB
         S11[HA Status]
         S12[DP Tasks]
         S13[DP Cores]
+        S14[Master Key]
     end
     
     subgraph Env[Environmental - 4 measurements]
@@ -527,7 +528,7 @@ Firewalls (XML API)
    PaloAltoClient (Authentication, XML parsing)
          ↓
    Stats Collectors (Data extraction)
-     - SystemStats (13 system + 4 environmental)
+     - SystemStats (14 system + 4 environmental)
      - InterfaceStats (4 measurements)
      - RoutingStats (4 measurements)
      - GlobalCounters (10 categories)
@@ -536,7 +537,7 @@ Firewalls (XML API)
          ↓
    JSON Output (Structured data)
          ↓
-   InfluxDB Converter (42 measurements → Line protocol)
+   InfluxDB Converter (43 measurements → Line protocol)
          ↓
    InfluxDB (Time-series storage)
          ↓

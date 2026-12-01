@@ -444,6 +444,109 @@ class TestSystemConverter:
             assert any(measurement in line for line in lines)
 
 
+class TestMasterKeyConversion:
+    """Test cases for master key properties conversion."""
+    
+    @pytest.fixture
+    def masterkey_default_11x(self):
+        """PAN-OS 11.x with the default master key (after parse_data_types)."""
+        return {
+            'expire-at': 0,
+            'remind-at': 0,
+            'changed-at': 'unspecified',
+            'hours-to-expiry': 0,
+            'minutes-to-expiry': 0,
+            'seconds-to-expiry': 0,
+            'hours-to-reminder': 0,
+            'minutes-to-reminder': 0,
+            'seconds-to-reminder': 0,
+            'on-hsm': 'no',
+            'auto-renew-mkey': 0,
+            'is-default-mkey': 'yes'
+        }
+    
+    @pytest.fixture
+    def masterkey_custom_12x(self):
+        """PAN-OS 12.x with a custom master key (after parse_data_types)."""
+        return {
+            'expire-at': '2029/01/05 08:58:31',
+            'remind-at': '2028/01/06 08:58:31',
+            'changed-at': '2026/11/29 08:58:31',
+            'hours-to-expiry': 18376,
+            'minutes-to-expiry': 1102613,
+            'seconds-to-expiry': 66156804,
+            'hours-to-reminder': 8760,
+            'minutes-to-reminder': 525600,
+            'seconds-to-reminder': 31536000,
+            'on-hsm': 'no',
+            'auto-renew-mkey': '600 days 1 hours ',
+            'is-default-mkey': 'no'
+        }
+    
+    def _masterkey_line(self, mkey):
+        lines = SystemConverter().convert('test-fw', {'masterkey': mkey})
+        matches = [l for l in lines if l.startswith('palo_alto_masterkey')]
+        return matches[0] if matches else None
+    
+    @pytest.mark.unit
+    def test_default_key_11x(self, masterkey_default_11x):
+        """Default key reports flags but no expiry/reminder counters."""
+        line = self._masterkey_line(masterkey_default_11x)
+        
+        assert line is not None
+        assert 'hostname=test-fw' in line
+        assert 'is_default_mkey=true' in line
+        assert 'on_hsm=false' in line
+        assert 'expiry_configured=false' in line
+        assert 'auto_renew_hours=0i' in line
+        assert 'auto_renew_enabled=false' in line
+        for field in ('expire_at', 'remind_at', 'changed_at', 'seconds_to_expiry',
+                      'hours_to_expiry', 'days_to_expiry', 'seconds_to_reminder',
+                      'hours_to_reminder'):
+            assert f'{field}=' not in line
+    
+    @pytest.mark.unit
+    def test_custom_key_12x(self, masterkey_custom_12x):
+        """Custom key reports expiry, reminder, and auto-renew values."""
+        line = self._masterkey_line(masterkey_custom_12x)
+        
+        assert 'is_default_mkey=false' in line
+        assert 'expiry_configured=true' in line
+        assert 'expire_at="2029/01/05 08:58:31"' in line
+        assert 'remind_at="2028/01/06 08:58:31"' in line
+        assert 'changed_at="2026/11/29 08:58:31"' in line
+        assert 'seconds_to_expiry=66156804i' in line
+        assert 'hours_to_expiry=18376i' in line
+        assert 'days_to_expiry=765.7' in line
+        assert 'seconds_to_reminder=31536000i' in line
+        assert 'hours_to_reminder=8760i' in line
+        assert 'auto_renew_hours=14401i' in line
+        assert 'auto_renew_enabled=true' in line
+    
+    @pytest.mark.unit
+    @pytest.mark.parametrize('data', [{}, {'masterkey': {}}, {'masterkey': None}])
+    def test_no_masterkey_data(self, data):
+        """No line is generated when master key data is missing or empty."""
+        lines = SystemConverter().convert('test-fw', data)
+        assert not any(l.startswith('palo_alto_masterkey') for l in lines)
+    
+    @pytest.mark.unit
+    @pytest.mark.parametrize('value,expected', [
+        (0, 0),
+        ('0', 0),
+        ('1 days ', 24),
+        ('5 hours', 5),
+        ('600 days 1 hours ', 14401),
+        ('2 days 3 hours 120 minutes', 53),
+        ('garbage', None),
+        (None, None),
+        ('', None),
+    ])
+    def test_parse_auto_renew_hours(self, value, expected):
+        """Auto-renew values from 11.x and 12.x normalise to hours."""
+        assert SystemConverter()._parse_auto_renew_hours(value) == expected
+
+
 class TestInterfaceConverter:
     """Test cases for InterfaceConverter."""
     

@@ -7,7 +7,7 @@ statistics into InfluxDB line protocol format for time-series monitoring.
 
 Features:
 - Schema-driven design based on comprehensive data analysis
-- Support for all 42 measurements across 7 categories
+- Support for all 43 measurements across 7 categories
 - Smart fallback logic for routing table counts (2 additional fallback measurements)
 - Proper type handling and data conversions
 - Multi-firewall support with consistent tagging
@@ -234,7 +234,7 @@ class DataConverter:
 
 
 class SystemConverter(DataConverter):
-    """Converter for system module (13 measurements)."""
+    """Converter for system module (14 measurements)."""
     
     def convert(self, hostname: str, data: Dict[str, Any]) -> List[str]:
         """Convert system module data to InfluxDB line protocol."""
@@ -315,6 +315,12 @@ class SystemConverter(DataConverter):
         if 'extended_cpu' in data:
             core_lines = self._convert_cpu_dataplane_cores(hostname, data['extended_cpu'])
             lines.extend(core_lines)
+        
+        # 14. Master Key Properties
+        if data.get('masterkey'):
+            line = self._convert_masterkey(hostname, data['masterkey'])
+            if line:
+                lines.append(line)
         
         self.stats['lines_generated'] += len(lines)
         return lines
@@ -578,6 +584,86 @@ class SystemConverter(DataConverter):
             fields['running_sync_enabled'] = group.get('running-sync-enabled')
         
         return InfluxDBLineProtocol.build_line('palo_alto_ha_status', tags, fields, self.timestamp)
+    
+    def _parse_auto_renew_hours(self, value: Any) -> Optional[int]:
+        """
+        Parse the master key auto-renew interval into hours.
+        
+        PAN-OS 11.x returns 0 when auto-renew is disabled, while PAN-OS 12.x
+        returns a duration string such as "600 days 1 hours ".
+        
+        Args:
+            value: Raw auto-renew-mkey value (int or str)
+            
+        Returns:
+            Total hours (0 means disabled) or None if parsing fails
+        """
+        if value is None or value == '':
+            return None
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, (int, float)):
+            return int(value)
+        
+        value_str = str(value).strip()
+        if value_str.isdigit():
+            return int(value_str)
+        
+        days = re.search(r'(\d+)\s*days?', value_str)
+        hours = re.search(r'(\d+)\s*hours?', value_str)
+        minutes = re.search(r'(\d+)\s*minutes?', value_str)
+        if not (days or hours or minutes):
+            return None
+        
+        total_hours = 0
+        if days:
+            total_hours += int(days.group(1)) * 24
+        if hours:
+            total_hours += int(hours.group(1))
+        if minutes:
+            total_hours += int(minutes.group(1)) // 60
+        return total_hours
+    
+    def _convert_masterkey(self, hostname: str, mkey: Dict) -> Optional[str]:
+        """Convert master key properties (expiry, reminder, default-key status)."""
+        tags = {'hostname': hostname}
+        
+        def yes_no(value: Any) -> Optional[bool]:
+            return True if value == 'yes' else False if value == 'no' else None
+        
+        expire_at = mkey.get('expire-at')
+        expiry_configured = expire_at not in (None, '', 0, '0')
+        
+        changed_at = mkey.get('changed-at')
+        if changed_at in (None, '', 0, '0', 'unspecified'):
+            changed_at = None
+        
+        auto_renew_hours = self._parse_auto_renew_hours(mkey.get('auto-renew-mkey'))
+        
+        fields = {
+            'is_default_mkey': yes_no(mkey.get('is-default-mkey')),
+            'on_hsm': yes_no(mkey.get('on-hsm')),
+            'expiry_configured': expiry_configured,
+            'changed_at': str(changed_at) if changed_at is not None else None,
+            'auto_renew_hours': auto_renew_hours,
+            'auto_renew_enabled': auto_renew_hours > 0 if auto_renew_hours is not None else None
+        }
+        
+        # A default key reports 0 for every counter, which would otherwise graph as "expires now"
+        if expiry_configured:
+            seconds_to_expiry = self.safe_int(mkey.get('seconds-to-expiry'))
+            remind_at = mkey.get('remind-at')
+            fields.update({
+                'expire_at': str(expire_at),
+                'remind_at': str(remind_at) if remind_at not in (None, '', 0, '0') else None,
+                'seconds_to_expiry': seconds_to_expiry,
+                'hours_to_expiry': self.safe_int(mkey.get('hours-to-expiry')),
+                'days_to_expiry': self.safe_float(seconds_to_expiry / 86400, 2) if seconds_to_expiry is not None else None,
+                'seconds_to_reminder': self.safe_int(mkey.get('seconds-to-reminder')),
+                'hours_to_reminder': self.safe_int(mkey.get('hours-to-reminder'))
+            })
+        
+        return InfluxDBLineProtocol.build_line('palo_alto_masterkey', tags, fields, self.timestamp)
     
     def _parse_task_cpu(self, value: str) -> Optional[float]:
         """

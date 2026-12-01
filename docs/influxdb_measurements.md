@@ -1,14 +1,14 @@
 # InfluxDB Measurements Reference
 
 **Generated from Schema Version:** 1.6.0  
-**Total Measurements:** 42  
+**Total Measurements:** 43  
 **Categories:** System, Environmental, Interfaces, Routing, Counters, GlobalProtect, VPN
 
 This document provides a comprehensive reference for all InfluxDB measurements created by the `influxdb_converter.py` tool. Each measurement is documented with its tags (dimensions for filtering) and fields (metrics to monitor).
 
 ## Table of Contents
 
-- [System Measurements (13)](#system-measurements)
+- [System Measurements (14)](#system-measurements)
   - [palo_alto_system_identity](#palo_alto_system_identity)
   - [palo_alto_system_uptime](#palo_alto_system_uptime)
   - [palo_alto_content_versions](#palo_alto_content_versions)
@@ -20,6 +20,7 @@ This document provides a comprehensive reference for all InfluxDB measurements c
   - [palo_alto_task_stats](#palo_alto_task_stats)
   - [palo_alto_disk_usage](#palo_alto_disk_usage)
   - [palo_alto_ha_status](#palo_alto_ha_status)
+  - [palo_alto_masterkey](#palo_alto_masterkey)
   - [palo_alto_cpu_dataplane_tasks](#palo_alto_cpu_dataplane_tasks)
   - [palo_alto_cpu_dataplane_cores](#palo_alto_cpu_dataplane_cores)
 - [Environmental Measurements (4)](#environmental-measurements)
@@ -457,6 +458,51 @@ System measurements provide insight into firewall health, performance, and resou
 - State duration fields help identify recent failovers
 - Flap counters indicate HA instability - investigate if non-zero
 - PAN-OS 12.x no longer reports ND/OC compatibility, so `nd_compat` and `oc_compat` are absent for 12.x firewalls
+
+---
+
+### palo_alto_masterkey
+
+**Category:** System  
+**Description:** Master key expiry, reminder, auto-renew, and default-key status (`show system masterkey-properties`)  
+**Update Frequency:** Frequently (every collection)  
+**Cardinality:** Low  
+**Data Points per Collection:** 1
+
+#### Tags
+
+| Tag | Type | Example | Description |
+|-----|------|---------|-------------|
+| `hostname` | string | MO-P-FW02 | Device hostname |
+
+#### Fields
+
+| Field | Type | Unit | Example | Description |
+|-------|------|------|---------|-------------|
+| `is_default_mkey` | boolean | - | false | Default (publicly known) master key in use |
+| `on_hsm` | boolean | - | false | Master key stored on an HSM |
+| `expiry_configured` | boolean | - | true | Master key has an expiry date set |
+| `expire_at` | string | - | 2029/01/05 08:58:31 | Expiry date (firewall local time) |
+| `remind_at` | string | - | 2028/01/06 08:58:31 | Reminder date (firewall local time) |
+| `changed_at` | string | - | 2026/11/29 08:58:31 | Last master key change (firewall local time) |
+| `seconds_to_expiry` | integer | seconds | 66156804 | Time until expiry |
+| `hours_to_expiry` | integer | hours | 18376 | Time until expiry |
+| `days_to_expiry` | float | days | 765.7 | Time until expiry (derived from `seconds_to_expiry`) |
+| `seconds_to_reminder` | integer | seconds | 31536000 | Time until reminder |
+| `hours_to_reminder` | integer | hours | 8760 | Time until reminder |
+| `auto_renew_hours` | integer | hours | 14401 | Auto-renew interval (0 = disabled) |
+| `auto_renew_enabled` | boolean | - | true | Auto-renew enabled (`auto_renew_hours` > 0) |
+
+#### Notes
+- The default master key is publicly known and is a critical security risk. Starting with PAN-OS 12.2.2 the firewall enforces replacing it with a custom key within a configurable grace period ([Configure the Master Key](https://docs.paloaltonetworks.com/ngfw/administration/certificate-management/master-key-encryption/configure-master-key))
+- PAN-OS 11.x firewalls using the default key report `0` for every expiry/reminder value and `unspecified` for `changed-at`. In that case `expiry_configured` is false and the expiry, reminder, and `changed_at` fields are omitted so they don't graph as "expires now"
+- `auto-renew-mkey` is `0` on 11.x and a duration string such as `600 days 1 hours` on 12.x; it is normalised to `auto_renew_hours` so the field type never changes
+- Date strings are in the firewall's local timezone; use the relative `*_to_expiry` / `*_to_reminder` fields for alerting
+- The `minutes-to-*` values are not stored as they duplicate the seconds/hours fields
+- **Critical alerting scenarios:**
+  - Alert when `is_default_mkey` = true (default key in use)
+  - Alert when `days_to_expiry` < 30 (master key about to expire)
+  - Alert when `expiry_configured` = true and `auto_renew_enabled` = false (key will expire without renewal)
 
 ---
 

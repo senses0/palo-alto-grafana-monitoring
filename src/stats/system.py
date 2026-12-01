@@ -121,6 +121,17 @@ class SystemStats:
             else:
                 logger.debug(f"Extended CPU data collection disabled for firewall {firewall_name}")
             
+            # Get master key properties (if enabled)
+            if self.stats_config.is_collection_enabled('system', 'masterkey', firewall_name):
+                try:
+                    masterkey_data = client.execute_operational_command('<show><system><masterkey-properties></masterkey-properties></system></show>')
+                    result['masterkey'] = masterkey_data.get('result') or {}
+                except Exception as e:
+                    logger.warning(f"Failed to get master key properties: {e}")
+                    result['masterkey'] = {}
+            else:
+                logger.debug(f"Master key collection disabled for firewall {firewall_name}")
+            
             # Add timestamp
             result['timestamp'] = datetime.now().isoformat()
             
