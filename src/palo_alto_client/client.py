@@ -40,6 +40,9 @@ class PaloAltoClient:
         """
         self.max_workers = max_workers
         self.firewall_name = firewall_name
+        # Set after a connection failure so later commands in this process
+        # fail immediately instead of repeating the full retry budget.
+        self._unreachable = False
         
         # If a specific firewall is requested, initialize single firewall mode
         if firewall_name:
@@ -311,134 +314,176 @@ class PaloAltoClient:
         # Return hostname if successful, otherwise fall back to firewall config name
         return hostname if hostname else firewall_name
     
+    def _cached_hostname(self, firewall_name: str) -> str:
+        """Return a cached hostname without querying the firewall.
+        
+        Args:
+            firewall_name: Config name of the firewall
+            
+        Returns:
+            Cached hostname, or the config name when no valid cache entry exists
+        """
+        if not getattr(self, 'hostname_cache_enabled', False):
+            return firewall_name
+        if not self._is_cache_entry_valid(firewall_name):
+            return firewall_name
+        hostname = self.hostname_cache[firewall_name].get('hostname')
+        return hostname or firewall_name
+    
+    def _operation_success(self, firewall_name: str, result: Any) -> Dict[str, Any]:
+        """Build a successful per-firewall result, refreshing the hostname cache."""
+        try:
+            hostname = self.get_hostname(firewall_name)
+        except Exception as e:
+            logger.warning(f"Could not resolve hostname for {firewall_name}: {e}")
+            hostname = self._cached_hostname(firewall_name)
+        return {
+            'success': True,
+            'data': result,
+            'error': None,
+            'hostname': hostname
+        }
+    
+    def _operation_failure(self, firewall_name: str, error: Any) -> Dict[str, Any]:
+        """Build a failed per-firewall result without querying that firewall again."""
+        return {
+            'success': False,
+            'data': None,
+            'error': str(error),
+            'hostname': self._cached_hostname(firewall_name)
+        }
+    
+    def _result_from_future(self, firewall_name: str, future) -> Dict[str, Any]:
+        """Read one firewall future. A failure stays on that firewall."""
+        try:
+            result = future.result()
+        except Exception as e:
+            logger.error(f"Operation failed for {firewall_name}: {e}")
+            return self._operation_failure(firewall_name, e)
+        
+        logger.debug(f"Operation completed successfully for {firewall_name}")
+        return self._operation_success(firewall_name, result)
+    
+    def _collect_operation_results(self, clients: Dict[str, 'PaloAltoClient'],
+                                   operation: Callable[['PaloAltoClient'], Any]) -> Dict[str, Any]:
+        """Run an operation on each firewall and always return every firewall's result.
+        
+        Each firewall is bounded by its own request timeout and retries. A batch
+        deadline is not applied: one unreachable firewall must not discard results
+        already collected for the others.
+        
+        Args:
+            clients: Firewall name to client
+            operation: Callable invoked with each client
+            
+        Returns:
+            Mapping of firewall name to success, data, error, and hostname
+        """
+        results: Dict[str, Any] = {}
+        if not clients:
+            return results
+        
+        executor = ThreadPoolExecutor(max_workers=self.max_workers)
+        future_to_firewall = {
+            executor.submit(operation, client): name
+            for name, client in clients.items()
+        }
+        pending = set(future_to_firewall)
+        
+        try:
+            # No batch timeout. as_completed(timeout=...) is a deadline for the
+            # whole set, and a down firewall's retries would raise TimeoutError
+            # before the healthy firewalls were returned.
+            for future in as_completed(future_to_firewall):
+                pending.discard(future)
+                firewall_name = future_to_firewall[future]
+                results[firewall_name] = self._result_from_future(firewall_name, future)
+        except TimeoutError as e:
+            logger.error(f"Multi-firewall collection timed out: {e}")
+            for future in list(pending):
+                firewall_name = future_to_firewall[future]
+                if future.done():
+                    results[firewall_name] = self._result_from_future(firewall_name, future)
+                else:
+                    future.cancel()
+                    message = f"Operation timed out before completion: {e}"
+                    results[firewall_name] = self._operation_failure(firewall_name, message)
+                    logger.error(f"Operation did not finish for {firewall_name}: {e}")
+        finally:
+            # Do not block the caller on a firewall that is still retrying.
+            executor.shutdown(wait=False, cancel_futures=True)
+        
+        return results
+    
     # ========================================
     # Multi-Firewall Operations
     # ========================================
     
     def execute_on_all_firewalls(self, operation: Callable[['PaloAltoClient'], Any], 
                                 timeout: int = 30) -> Dict[str, Any]:
-        """Execute an operation on all firewalls concurrently."""
+        """Execute an operation on all firewalls concurrently.
+        
+        A failure on one firewall is recorded for that firewall and does not
+        discard results from the others. ``timeout`` is accepted for
+        compatibility and is not used as a batch deadline; each firewall is
+        bounded by its own request timeout and retries.
+        
+        Args:
+            operation: Callable invoked with each firewall client
+            timeout: Unused batch deadline, retained for compatibility
+            
+        Returns:
+            Mapping of firewall name to success, data, error, and hostname
+        """
+        del timeout  # Per-request timeouts bound each firewall, not this batch.
         if not self.multi_firewall_mode:
-            # Single firewall mode - execute on the single firewall
             try:
                 result = operation(self)
-                hostname = self.get_hostname(self.firewall_name)
-                return {self.firewall_name: {
-                    'success': True,
-                    'data': result,
-                    'error': None,
-                    'hostname': hostname
-                }}
+                return {self.firewall_name: self._operation_success(self.firewall_name, result)}
             except Exception as e:
-                hostname = self.get_hostname(self.firewall_name)
-                return {self.firewall_name: {
-                    'success': False,
-                    'data': None,
-                    'error': str(e),
-                    'hostname': hostname
-                }}
+                logger.error(f"Operation failed for {self.firewall_name}: {e}")
+                return {self.firewall_name: self._operation_failure(self.firewall_name, e)}
         
-        # Multi-firewall mode
-        results = {}
-        
-        with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
-            # Submit all operations
-            future_to_firewall = {
-                executor.submit(operation, client): name 
-                for name, client in self.firewalls.items()
-            }
-            
-            # Collect results
-            for future in as_completed(future_to_firewall, timeout=timeout):
-                firewall_name = future_to_firewall[future]
-                hostname = self.get_hostname(firewall_name)
-                try:
-                    result = future.result()
-                    results[firewall_name] = {
-                        'success': True,
-                        'data': result,
-                        'error': None,
-                        'hostname': hostname
-                    }
-                    logger.debug(f"Operation completed successfully for {firewall_name}")
-                except Exception as e:
-                    results[firewall_name] = {
-                        'success': False,
-                        'data': None,
-                        'error': str(e),
-                        'hostname': hostname
-                    }
-                    logger.error(f"Operation failed for {firewall_name}: {e}")
-        
-        return results
+        return self._collect_operation_results(self.firewalls, operation)
     
     def execute_on_specific_firewalls(self, firewall_names: List[str], 
                                     operation: Callable[['PaloAltoClient'], Any],
                                     timeout: int = 30) -> Dict[str, Any]:
-        """Execute an operation on specific firewalls."""
+        """Execute an operation on specific firewalls.
+        
+        A failure on one firewall is recorded for that firewall and does not
+        discard results from the others. ``timeout`` is accepted for
+        compatibility and is not used as a batch deadline.
+        
+        Args:
+            firewall_names: Config names to query
+            operation: Callable invoked with each firewall client
+            timeout: Unused batch deadline, retained for compatibility
+            
+        Returns:
+            Mapping of firewall name to success, data, error, and hostname
+        """
+        del timeout  # Per-request timeouts bound each firewall, not this batch.
         if not self.multi_firewall_mode:
-            # Single firewall mode - check if the requested firewall matches
-            if self.firewall_name in firewall_names:
-                try:
-                    result = operation(self)
-                    hostname = self.get_hostname(self.firewall_name)
-                    return {self.firewall_name: {
-                        'success': True,
-                        'data': result,
-                        'error': None,
-                        'hostname': hostname
-                    }}
-                except Exception as e:
-                    hostname = self.get_hostname(self.firewall_name)
-                    return {self.firewall_name: {
-                        'success': False,
-                        'data': None,
-                        'error': str(e),
-                        'hostname': hostname
-                    }}
-            else:
+            if self.firewall_name not in firewall_names:
                 return {}
+            try:
+                result = operation(self)
+                return {self.firewall_name: self._operation_success(self.firewall_name, result)}
+            except Exception as e:
+                logger.error(f"Operation failed for {self.firewall_name}: {e}")
+                return {self.firewall_name: self._operation_failure(self.firewall_name, e)}
         
-        # Multi-firewall mode
-        results = {}
-        
-        # Filter to only requested firewalls
         requested_firewalls = {
-            name: client for name, client in self.firewalls.items() 
+            name: client for name, client in self.firewalls.items()
             if name in firewall_names
         }
         
         if not requested_firewalls:
             logger.warning(f"No requested firewalls found: {firewall_names}")
-            return results
+            return {}
         
-        with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
-            future_to_firewall = {
-                executor.submit(operation, client): name 
-                for name, client in requested_firewalls.items()
-            }
-            
-            for future in as_completed(future_to_firewall, timeout=timeout):
-                firewall_name = future_to_firewall[future]
-                hostname = self.get_hostname(firewall_name)
-                try:
-                    result = future.result()
-                    results[firewall_name] = {
-                        'success': True,
-                        'data': result,
-                        'error': None,
-                        'hostname': hostname
-                    }
-                except Exception as e:
-                    results[firewall_name] = {
-                        'success': False,
-                        'data': None,
-                        'error': str(e),
-                        'hostname': hostname
-                    }
-                    logger.error(f"Operation failed for {firewall_name}: {e}")
-        
-        return results
+        return self._collect_operation_results(requested_firewalls, operation)
     
     def get_firewall_names(self) -> List[str]:
         """Get list of all available firewall names."""
@@ -560,12 +605,26 @@ class PaloAltoClient:
         
         return validation_results
 
+    def _is_connectivity_error(self, error: BaseException) -> bool:
+        """Return True when the firewall itself could not be reached.
+        
+        HTTP responses are not connectivity failures: the firewall answered,
+        so later commands in this run should still be attempted.
+        """
+        return isinstance(error, (requests.exceptions.ConnectionError, requests.exceptions.Timeout))
+    
     def _make_request(self, method: str, endpoint: str, params: Dict[str, Any] = None, 
                      retries: int = None) -> requests.Response:
         """Make HTTP request with retry logic."""
         # Update logger context for this specific firewall instance
         if hasattr(self, 'firewall_name') and self.firewall_name:
             update_logger_firewall_context(logger, self.firewall_name, self.host)
+        
+        if self._unreachable:
+            raise ConnectionError(
+                f"Skipping request to {self.firewall_name or self.host}: "
+                "firewall is unreachable after an earlier connection failure"
+            )
         
         if retries is None:
             retries = self.max_retries
@@ -594,6 +653,10 @@ class PaloAltoClient:
                 
             except requests.exceptions.RequestException as e:
                 if attempt == retries:
+                    # The first connection failure still uses the retry budget.
+                    # Later commands on this client fail immediately.
+                    if self._is_connectivity_error(e):
+                        self._unreachable = True
                     logger.error(f"Request failed after {retries + 1} attempts: {e}")
                     raise ConnectionError(f"Failed to connect to firewall: {e}")
                 else:

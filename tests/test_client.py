@@ -1,8 +1,12 @@
 """Pytest tests for the unified Palo Alto client functionality."""
 
+import threading
+import time
+
 import pytest
 import requests
 import xml.etree.ElementTree as ET
+from concurrent.futures import as_completed as real_as_completed
 from datetime import datetime
 import json
 from unittest.mock import Mock, patch, MagicMock, call
@@ -255,3 +259,167 @@ class TestPaloAltoClientUtilities:
             assert 'errors' in result
             assert result['valid'] is True
             assert len(result['errors']) == 0
+
+
+def _bare_firewall(name: str) -> PaloAltoClient:
+    """Build a client shell that does not read config or open a connection."""
+    firewall = PaloAltoClient.__new__(PaloAltoClient)
+    firewall.firewall_name = name
+    firewall.host = f"{name}.example"
+    firewall.multi_firewall_mode = False
+    firewall.hostname_cache_enabled = False
+    firewall.hostname_cache = {}
+    firewall._unreachable = False
+    return firewall
+
+
+def _multi_parent(*firewalls: PaloAltoClient) -> PaloAltoClient:
+    """Build a multi-firewall client around prebuilt firewall shells."""
+    parent = PaloAltoClient.__new__(PaloAltoClient)
+    parent.multi_firewall_mode = True
+    parent.max_workers = 5
+    parent.firewall_name = None
+    parent.hostname_cache_enabled = False
+    parent.hostname_cache = {}
+    parent.firewalls = {firewall.firewall_name: firewall for firewall in firewalls}
+    return parent
+
+
+class TestDownFirewallIsolation:
+    """One unreachable firewall must not drop results from the others."""
+
+    @pytest.mark.unit
+    def test_down_firewall_does_not_drop_healthy_results(self):
+        """A connection error on one firewall leaves the other firewall's data."""
+        healthy = _bare_firewall('healthy-fw')
+        down = _bare_firewall('down-fw')
+        parent = _multi_parent(healthy, down)
+
+        def operation(firewall: PaloAltoClient):
+            if firewall.firewall_name == 'down-fw':
+                # Longer than the old batch deadline argument passed below.
+                time.sleep(0.2)
+                raise ConnectionError('connection refused')
+            return {'system': 'up'}
+
+        results = parent.execute_on_all_firewalls(operation, timeout=0)
+
+        assert results['healthy-fw']['success'] is True
+        assert results['healthy-fw']['data'] == {'system': 'up'}
+        assert results['healthy-fw']['error'] is None
+        assert results['down-fw']['success'] is False
+        assert results['down-fw']['data'] is None
+        assert 'connection refused' in results['down-fw']['error']
+        assert results['down-fw']['hostname'] == 'down-fw'
+
+    @pytest.mark.unit
+    def test_specific_firewalls_keep_healthy_results(self):
+        """execute_on_specific_firewalls uses the same isolation."""
+        healthy = _bare_firewall('healthy-fw')
+        down = _bare_firewall('down-fw')
+        parent = _multi_parent(healthy, down)
+
+        def operation(firewall: PaloAltoClient):
+            if firewall.firewall_name == 'down-fw':
+                raise ConnectionError('connection refused')
+            return {'routes': 3}
+
+        results = parent.execute_on_specific_firewalls(
+            ['healthy-fw', 'down-fw'], operation, timeout=0
+        )
+
+        assert results['healthy-fw']['success'] is True
+        assert results['healthy-fw']['data'] == {'routes': 3}
+        assert results['down-fw']['success'] is False
+
+    @pytest.mark.unit
+    def test_batch_timeout_keeps_completed_firewalls(self, monkeypatch):
+        """A batch TimeoutError records unfinished firewalls and keeps the rest."""
+        healthy = _bare_firewall('healthy-fw')
+        down = _bare_firewall('down-fw')
+        parent = _multi_parent(healthy, down)
+        release = threading.Event()
+
+        def operation(firewall: PaloAltoClient):
+            if firewall.firewall_name == 'down-fw':
+                release.wait(2)
+                return {'late': True}
+            return {'system': 'up'}
+
+        def as_completed_then_timeout(fs, timeout=None):
+            iterator = real_as_completed(fs)
+            yield next(iterator)
+            raise TimeoutError('1 (of 2) futures unfinished')
+
+        monkeypatch.setattr(
+            'src.palo_alto_client.client.as_completed',
+            as_completed_then_timeout
+        )
+
+        try:
+            results = parent.execute_on_all_firewalls(operation, timeout=30)
+        finally:
+            release.set()
+
+        assert results['healthy-fw']['success'] is True
+        assert results['healthy-fw']['data'] == {'system': 'up'}
+        assert results['down-fw']['success'] is False
+        assert 'timed out' in results['down-fw']['error']
+
+
+def _request_client() -> PaloAltoClient:
+    """Build a client shell whose HTTP calls can be patched."""
+    client = PaloAltoClient.__new__(PaloAltoClient)
+    client.firewall_name = 'down-fw'
+    client.host = '10.0.0.9'
+    client.base_url = 'https://10.0.0.9:443'
+    client.verify_ssl = False
+    client.timeout = 5
+    client.max_retries = 2
+    client.retry_delay = 0
+    client._unreachable = False
+    client.auth = Mock()
+    client.auth.get_api_key.return_value = 'test-key'
+    return client
+
+
+class TestUnreachableFailFast:
+    """A dead firewall retries once, then later commands skip the network."""
+
+    @pytest.mark.unit
+    def test_connection_failure_skips_later_requests(self, monkeypatch):
+        client = _request_client()
+        calls = {'count': 0}
+
+        def refuse(*args, **kwargs):
+            calls['count'] += 1
+            raise requests.exceptions.ConnectionError('connection refused')
+
+        monkeypatch.setattr('src.palo_alto_client.client.requests.request', refuse)
+
+        with pytest.raises(ConnectionError, match='connection refused'):
+            client._make_request('GET', '/api/')
+
+        assert calls['count'] == 3
+        assert client._unreachable is True
+
+        with pytest.raises(ConnectionError, match='unreachable'):
+            client._make_request('GET', '/api/')
+
+        assert calls['count'] == 3
+
+    @pytest.mark.unit
+    def test_http_error_does_not_mark_unreachable(self, monkeypatch):
+        client = _request_client()
+        client.max_retries = 0
+        response = Mock()
+        response.raise_for_status.side_effect = requests.exceptions.HTTPError('500')
+        monkeypatch.setattr(
+            'src.palo_alto_client.client.requests.request',
+            lambda *args, **kwargs: response
+        )
+
+        with pytest.raises(ConnectionError, match='500'):
+            client._make_request('GET', '/api/')
+
+        assert client._unreachable is False
