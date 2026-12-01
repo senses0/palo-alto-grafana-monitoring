@@ -658,11 +658,11 @@ class ComprehensiveDataAnalyzer:
             
             data = fw_data['data']
             
-            # Environmental data is only available on hardware firewalls
-            if 'environmental' not in data:
+            # Environmental data is only available on hardware firewalls.
+            # PAN-OS 12 VM firewalls return null instead of omitting the key.
+            env_data = data.get('environmental')
+            if not isinstance(env_data, dict) or not env_data:
                 continue
-            
-            env_data = data['environmental']
             hostname = data.get('system_info', {}).get('system', {}).get('hostname', firewall_name)
             
             # Thermal Sensors

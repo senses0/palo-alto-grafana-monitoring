@@ -92,7 +92,7 @@ class SystemStats:
             if self.stats_config.is_collection_enabled('system', 'environmental', firewall_name):
                 try:
                     environmental_data = client.execute_operational_command('<show><system><environmentals></environmentals></system></show>')
-                    result['environmental'] = environmental_data.get('result', {})
+                    result['environmental'] = environmental_data.get('result') or {}
                 except Exception as e:
                     logger.warning(f"Failed to get environmental data: {e}")
                     result['environmental'] = {}

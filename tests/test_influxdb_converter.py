@@ -11,6 +11,7 @@ from influxdb_converter import (
     InfluxDBLineProtocol,
     DataConverter,
     SystemConverter,
+    EnvironmentalConverter,
     InterfaceConverter,
     RoutingConverter,
     CountersConverter,
@@ -543,6 +544,53 @@ class TestInterfaceConverter:
         assert 'tx_bytes=2048000i' in counters_line
         assert 'rx_unicast=1000i' in counters_line
 
+    @pytest.mark.unit
+    def test_interface_counters_without_ena_allowance(self, sample_interface_data):
+        """PAN-OS 11.x ports have no ENA allowance counters, so none are emitted."""
+        converter = InterfaceConverter()
+        lines = converter.convert('test-fw', sample_interface_data)
+
+        counters_line = [l for l in lines if 'palo_alto_interface_counters_hw' in l][0]
+        assert 'allowance' not in counters_line
+
+    @pytest.mark.unit
+    def test_interface_counters_with_ena_allowance(self, sample_interface_data):
+        """PAN-OS 12.x on AWS reports ENA allowance counters on hardware ports."""
+        port = sample_interface_data['interface_counters']['hw']['entry'][0]['port']
+        port.update({
+            'bw_in_allowance_exceeded': 1,
+            'bw_out_allowance_exceeded': 2,
+            'pps_allowance_exceeded': 3,
+            'conntrack_allowance_exceeded': 4,
+            'conntrack_allowance_available': 5,
+            'linklocal_allowance_exceeded': 6,
+        })
+        converter = InterfaceConverter()
+        lines = converter.convert('test-fw', sample_interface_data)
+
+        counters_line = [l for l in lines if 'palo_alto_interface_counters_hw' in l][0]
+        assert 'bw_in_allowance_exceeded=1i' in counters_line
+        assert 'bw_out_allowance_exceeded=2i' in counters_line
+        assert 'pps_allowance_exceeded=3i' in counters_line
+        assert 'conntrack_allowance_exceeded=4i' in counters_line
+        assert 'conntrack_allowance_available=5i' in counters_line
+        assert 'linklocal_allowance_exceeded=6i' in counters_line
+
+
+class TestEnvironmentalConverter:
+    """Test cases for EnvironmentalConverter."""
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize('system_data', [
+        {},
+        {'environmental': None},
+        {'environmental': {}},
+    ], ids=['missing', 'null', 'empty'])
+    def test_no_environmental_data(self, system_data):
+        """VM firewalls omit the key (11.x) or return null (12.x)."""
+        converter = EnvironmentalConverter()
+        assert converter.convert('test-fw', system_data) == []
+
 
 class TestRoutingConverter:
     """Test cases for RoutingConverter."""
@@ -864,6 +912,29 @@ class TestVPNConverter:
         assert 'num_ipsec=5i' in line
         assert 'num_sslvpn=3i' in line
         assert 'total_flows=8i' in line
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize('dh_value,expected', [
+        ('DH14', 'pfs_dh_group="DH14"'),
+        ('no-pfs', 'pfs_dh_group="no-pfs"'),
+        (None, None),
+    ], ids=['pfs', 'no-pfs', 'pre-12'])
+    def test_ipsec_sa_pfs_dh_group(self, dh_value, expected):
+        """IPsec SAs report the PFS group on PAN-OS 12.x; older versions omit it."""
+        sa = {
+            'gwid': 1, 'gateway': 'GW1', 'tid': 2, 'name': 'T1', 'remote': '192.0.2.1',
+            'proto': 'ESP', 'enc': 'A256', 'hash': 'SHA1', 'life': 3600, 'remain': 1800,
+        }
+        if dh_value is not None:
+            sa['dh'] = dh_value
+        converter = VPNConverter()
+        lines = converter.convert('test-fw', {'ipsec_sa': {'entries': {'entry': [sa]}}})
+
+        sa_line = [l for l in lines if l.startswith('palo_alto_ipsec_sa')][0]
+        if expected:
+            assert expected in sa_line
+        else:
+            assert 'pfs_dh_group' not in sa_line
 
 
 class TestPaloAltoInfluxDBConverter:

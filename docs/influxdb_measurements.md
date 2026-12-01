@@ -430,8 +430,8 @@ System measurements provide insight into firewall health, performance, and resou
 | `max_flaps` | integer | - | 3 | Maximum flaps threshold configured |
 | **Version Compatibility** | | | | |
 | `dlp_compat` | string | - | Match | DLP version compatibility (Match, Mismatch) |
-| `nd_compat` | string | - | Match | Network Discovery version compatibility |
-| `oc_compat` | string | - | Match | OpenConfig version compatibility |
+| `nd_compat` | string | - | Match | Network Discovery version compatibility (PAN-OS 11.x and earlier only) |
+| `oc_compat` | string | - | Match | OpenConfig version compatibility (PAN-OS 11.x and earlier only) |
 | `build_compat` | string | - | Match | Software build compatibility |
 | `url_compat` | string | - | Mismatch | URL filtering database compatibility |
 | `app_compat` | string | - | Match | App/threat content compatibility |
@@ -456,6 +456,7 @@ System measurements provide insight into firewall health, performance, and resou
 - Compatibility mismatches can prevent proper failover - critical to monitor
 - State duration fields help identify recent failovers
 - Flap counters indicate HA instability - investigate if non-zero
+- PAN-OS 12.x no longer reports ND/OC compatibility, so `nd_compat` and `oc_compat` are absent for 12.x firewalls
 
 ---
 
@@ -788,6 +789,12 @@ Interface measurements track physical and logical interface configuration, statu
 | `tx_error` | integer | packets | 0 | Transmit errors |
 | `tx_discards` | integer | packets | 0 | Transmit discards |
 | `link_down_count` | integer | - | 0 | Link down count |
+| `bw_in_allowance_exceeded` | integer | packets | 0 | Packets dropped/queued because inbound bandwidth exceeded the AWS instance allowance |
+| `bw_out_allowance_exceeded` | integer | packets | 0 | Packets dropped/queued because outbound bandwidth exceeded the AWS instance allowance |
+| `pps_allowance_exceeded` | integer | packets | 0 | Packets dropped because PPS exceeded the AWS instance allowance |
+| `conntrack_allowance_exceeded` | integer | packets | 0 | Packets dropped because AWS connection tracking was exhausted |
+| `conntrack_allowance_available` | integer | connections | 0 | Remaining AWS tracked connections before the allowance is reached |
+| `linklocal_allowance_exceeded` | integer | packets | 0 | Packets dropped because traffic to AWS link-local services (DNS, IMDS, NTP) exceeded the PPS allowance |
 | `ibytes` | integer | bytes | 80245248 | Input bytes |
 | `obytes` | integer | bytes | 58738520 | Output bytes |
 | `ipackets` | integer | packets | 1128430 | Input packets |
@@ -801,6 +808,8 @@ Interface measurements track physical and logical interface configuration, statu
 - One data point per physical interface
 - Monitor errors and discards for network hardware issues
 - Calculate bandwidth utilization from byte counters
+- `*_allowance_*` fields are AWS ENA counters, reported only by PAN-OS 12.x on AWS; they are absent on other platforms and versions
+- Alert when any `*_allowance_exceeded` counter increases: the instance is silently dropping traffic at the AWS level
 
 ---
 
@@ -1588,6 +1597,7 @@ VPN measurements track IPsec and SSL VPN tunnel statistics.
 | `protocol` | string | - | ESP | IPsec protocol |
 | `encryption` | string | - | A256 | Encryption algorithm |
 | `hash` | string | - | SHA1 | Hash algorithm |
+| `pfs_dh_group` | string | - | DH14 | PFS Diffie-Hellman group, or `no-pfs` (PAN-OS 12.x and later only) |
 | `inbound_spi` | integer | - | 4248218959 | Inbound SPI (Security Parameter Index) |
 | `outbound_spi` | integer | - | 4208195665 | Outbound SPI |
 | `lifetime_seconds` | integer | seconds | 3600 | SA lifetime |
@@ -1601,6 +1611,7 @@ VPN measurements track IPsec and SSL VPN tunnel statistics.
 - `remaining_percent` makes it easy to set percentage-based alerts
 - SPI values are unique identifiers for inbound/outbound traffic
 - SPIs change with each rekey operation
+- `no-pfs` in `pfs_dh_group` means the IPsec crypto profile has PFS disabled
 
 ---
 

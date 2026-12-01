@@ -633,6 +633,24 @@ class TestDataAnalyzerEdgeCases:
         assert len(analyzer.proposals) > 0
     
     @pytest.mark.unit
+    @pytest.mark.parametrize('env_value', [None, {}], ids=['null', 'empty'])
+    def test_analyze_environmental_without_data(self, env_value):
+        """PAN-OS 12.x VM firewalls return null environmental data."""
+        data = {
+            'system': {
+                'test-fw': {
+                    'success': True,
+                    'data': {'environmental': env_value}
+                }
+            }
+        }
+
+        analyzer = ComprehensiveDataAnalyzer(data)
+        analyzer.analyze_environmental_module()
+
+        assert analyzer.proposals == []
+
+    @pytest.mark.unit
     def test_proposal_with_none_values(self):
         """Test proposal with None values in tags and fields."""
         proposal = InfluxDBSchemaProposal('test', 'desc', 'cat')

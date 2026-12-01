@@ -806,12 +806,12 @@ class EnvironmentalConverter(DataConverter):
         """Convert environmental data to InfluxDB line protocol."""
         lines = []
         
-        # Environmental data is only available on hardware firewalls
-        if 'environmental' not in data:
+        # Environmental data is only available on hardware firewalls.
+        # PAN-OS 12 VM firewalls return null instead of omitting the key.
+        env_data = data.get('environmental')
+        if not isinstance(env_data, dict) or not env_data:
             self.log(f"No environmental data found for {hostname} (VM firewall?)", "DEBUG")
             return lines
-        
-        env_data = data['environmental']
         
         # 1. Thermal Sensors
         if 'thermal' in env_data:
@@ -1156,6 +1156,13 @@ class InterfaceConverter(DataConverter):
                 'tx_error': port.get('tx-error'),
                 'tx_discards': port.get('tx-discards'),
                 'link_down_count': port.get('link-down'),
+                # AWS ENA allowance counters (PAN-OS 12+ on AWS)
+                'bw_in_allowance_exceeded': port.get('bw_in_allowance_exceeded'),
+                'bw_out_allowance_exceeded': port.get('bw_out_allowance_exceeded'),
+                'pps_allowance_exceeded': port.get('pps_allowance_exceeded'),
+                'conntrack_allowance_exceeded': port.get('conntrack_allowance_exceeded'),
+                'conntrack_allowance_available': port.get('conntrack_allowance_available'),
+                'linklocal_allowance_exceeded': port.get('linklocal_allowance_exceeded'),
                 # Interface-level counters
                 'ibytes': interface.get('ibytes'),
                 'obytes': interface.get('obytes'),
@@ -1809,6 +1816,7 @@ class VPNConverter(DataConverter):
                 'protocol': sa.get('proto'),
                 'encryption': sa.get('enc'),
                 'hash': sa.get('hash'),
+                'pfs_dh_group': sa.get('dh'),
                 'inbound_spi': self.safe_int(sa.get('i_spi')),
                 'outbound_spi': self.safe_int(sa.get('o_spi')),
                 'lifetime_seconds': lifetime,
