@@ -148,6 +148,49 @@ MiB Swap:   4000.0 total,   3999.7 free,      0.2 used.   5575.6 avail Mem
         assert all('pid' not in item for item in result['processes'])
 
     @pytest.mark.unit
+    def test_parse_top_output_blank_root_user(self, system_stats_fixture):
+        """PAN-OS API top leaves USER empty for root. Those rows still parse."""
+        top_output = """top - 13:18:54 up 16:03,  1 user,  load average: 0.33, 0.41, 0.55
+Tasks: 293 total,   1 running, 292 sleeping,   0 stopped,   0 zombie
+%Cpu(s):  7.0 us,  2.3 sy,  0.0 ni, 89.9 id,  0.0 wa,  0.8 hi,  0.0 si,  0.0 st
+MiB Mem :  15966.2 total,   1815.6 free,  10188.7 used,   5431.8 buff/cache
+MiB Swap:   4000.0 total,   3734.0 free,    266.0 used.   5777.5 avail Mem 
+
+    PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM     TIME+ COMMAND
+   5827       20   0   68.2g   1.0g   1.0g S  18.8   6.4 214:38.42 pan_task
+   4225 pan_mgm+  20   0  531976  99224  29384 S  12.5   0.6  40:25.04 mgmtsrvr
+   5828       20   0   68.2g   1.0g   1.0g S  12.5   6.5 186:20.45 pan_task
+   4443       20   0  514928  63604  29392 S   6.2   0.4   3:33.58 dnsprox+
+ 622400       20   0   22940   9996   4996 R   6.2   0.1   0:00.01 top
+      3        0 -20       0      0      0 I   0.0   0.0   0:00.00 rcu_gp
+     18       rt   0       0      0      0 S   0.0   0.0   0:00.44 migrati+
+     19      -51   0       0      0      0 S   0.0   0.0   0:00.00 idle_in+
+     21       20   0       0      0      0 S   0.0   0.0   0:00.00 cpuhp/0
+   2562        1 -19       0      0      0 S   0.0   0.0   0:00.00 nfsd
+   3559        0 -20 4117232   1.0g 971188 S   0.0   6.4   3:39.54 md_apps
+    436 dbus      20   0   10800   4516   3948 S   0.0   0.0   0:00.00 dbus-br+
+   5820       20   0   69.4g   1.1g 971564 S   0.0   6.9   0:34.10 pan_comm
+   4824       20   0  146424   5740   4080 S   0.0   0.0   0:00.74 pan_task
+"""
+        result = system_stats_fixture.parse_top_output(top_output)
+        by_name = {item['process']: item for item in result['processes']}
+
+        pan_task = by_name['pan_task']
+        assert pan_task['process_count'] == 3
+        assert pan_task['cpu_percent'] == 31.3
+        assert pan_task['rss_mib'] == 2053.61
+        assert pan_task['cpu_time_seconds'] == 24059.61
+
+        assert by_name['mgmtsrvr']['cpu_percent'] == 12.5
+        assert by_name['md_apps']['rss_mib'] == 1024.0
+        assert by_name['pan_comm']['rss_mib'] == 1126.4
+        assert by_name['top']['running_count'] == 1
+        assert by_name['dbus-br+']['process_count'] == 1
+        assert by_name['nfsd']['process_count'] == 1
+        assert by_name['_kernel']['process_count'] == 1
+        assert sum(item['process_count'] for item in result['processes']) == 14
+
+    @pytest.mark.unit
     def test_parse_top_output_caps_processes(self, system_stats_fixture):
         """RSS ranking keeps a zombie, and a tiny idle command rolls into _other."""
         top_output = """top - 12:26:55 up 6 days,  1:15,  0 users,  load average: 0.81, 0.91, 0.79

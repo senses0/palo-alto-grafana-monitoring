@@ -32,6 +32,8 @@ _PROCESS_HEADER_RE = re.compile(
     r'^\s*PID\s+USER\s+PR\s+NI\s+VIRT\s+RES\s+SHR\s+S\s+%CPU\s+%MEM\s+TIME\+\s+COMMAND\s*$'
 )
 _SIZE_RE = re.compile(r'^([0-9]*\.?[0-9]+)([kmgtp])?$', re.IGNORECASE)
+_PROCESS_STATE_RE = re.compile(r'^[A-Z]$')
+_PERCENT_RE = re.compile(r'^\d+(?:\.\d+)?$')
 _CPU_TIME_DAYS_RE = re.compile(r'^(\d+)\+(\d+):(\d+):(\d+(?:\.\d+)?)$')
 _CPU_TIME_HMS_RE = re.compile(r'^(\d+):(\d+):(\d+(?:\.\d+)?)$')
 _CPU_TIME_MS_RE = re.compile(r'^(\d+):(\d+(?:\.\d+)?)$')
@@ -462,33 +464,41 @@ class SystemStats:
         return bucket
 
     def _parse_process_row(self, line: str) -> Optional[Dict[str, Any]]:
-        """Parse one top process row. Returns None when the line is not a row."""
+        """Parse one top process row. Returns None when the line is not a row.
+
+        The PAN-OS API copy of top leaves USER empty for uid 0, so root rows
+        have one fewer whitespace-separated field. The state column (a single
+        capital letter followed by %CPU and %MEM) anchors the rest.
+        """
         parts = line.split()
-        if len(parts) < 12 or not parts[0].isdigit():
+        if not parts or not parts[0].isdigit():
             return None
 
-        state = parts[7]
-        if not state or not state[0].isalpha():
+        state_index = None
+        for candidate in (7, 6):
+            if (
+                len(parts) > candidate + 4
+                and _PROCESS_STATE_RE.match(parts[candidate])
+                and _PERCENT_RE.match(parts[candidate + 1])
+                and _PERCENT_RE.match(parts[candidate + 2])
+            ):
+                state_index = candidate
+                break
+        if state_index is None:
             return None
 
-        command = self._normalize_command(' '.join(parts[11:]))
+        command = self._normalize_command(' '.join(parts[state_index + 4:]))
         if not command:
-            return None
-
-        try:
-            cpu_percent = float(parts[8])
-            mem_percent = float(parts[9])
-        except ValueError:
             return None
 
         return {
             'process': command,
-            'state': state[0],
-            'rss_mib': self._parse_size_mib(parts[5]),
-            'virt_mib': self._parse_size_mib(parts[4]),
-            'cpu_percent': cpu_percent,
-            'mem_percent': mem_percent,
-            'cpu_time_seconds': self._parse_cpu_time_seconds(parts[10]),
+            'state': parts[state_index],
+            'rss_mib': self._parse_size_mib(parts[state_index - 2]),
+            'virt_mib': self._parse_size_mib(parts[state_index - 3]),
+            'cpu_percent': float(parts[state_index + 1]),
+            'mem_percent': float(parts[state_index + 2]),
+            'cpu_time_seconds': self._parse_cpu_time_seconds(parts[state_index + 3]),
         }
 
     def _aggregate_processes(
