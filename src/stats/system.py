@@ -1,6 +1,6 @@
 """System statistics and monitoring (read-only)."""
 
-from typing import Dict, Any
+from typing import Dict, Any, List, Optional
 from datetime import datetime
 import re
 
@@ -11,6 +11,41 @@ from ..utils.stats_config import StatsCollectionConfig
 from config.settings import settings
 
 logger = get_logger(__name__)
+
+# Cardinality bounds for per-process series derived from `top`.
+# Overridden by stats_collection.top_processes, top_processes_hard_cap,
+# and min_cpu_percent when those settings are present.
+DEFAULT_TOP_PROCESSES = 25
+DEFAULT_TOP_PROCESSES_HARD_CAP = 40
+DEFAULT_MIN_CPU_PERCENT = 1.0
+
+# Sentinel series. `_kernel` collapses unbounded kernel-thread names.
+# `_other` is everything that did not make the cardinality cap.
+KERNEL_PROCESS_NAME = '_kernel'
+OTHER_PROCESS_NAME = '_other'
+
+# Kernel workers whose names include a CPU or instance id. A stable comm
+# such as `kswapd0` is left alone unless top prints it in brackets.
+_KERNEL_COMM_PREFIXES = frozenset({'kworker', 'migration', 'ksoftirqd', 'cpuhp'})
+
+_PROCESS_HEADER_RE = re.compile(
+    r'^\s*PID\s+USER\s+PR\s+NI\s+VIRT\s+RES\s+SHR\s+S\s+%CPU\s+%MEM\s+TIME\+\s+COMMAND\s*$'
+)
+_SIZE_RE = re.compile(r'^([0-9]*\.?[0-9]+)([kmgtp])?$', re.IGNORECASE)
+_CPU_TIME_DAYS_RE = re.compile(r'^(\d+)\+(\d+):(\d+):(\d+(?:\.\d+)?)$')
+_CPU_TIME_HMS_RE = re.compile(r'^(\d+):(\d+):(\d+(?:\.\d+)?)$')
+_CPU_TIME_MS_RE = re.compile(r'^(\d+):(\d+(?:\.\d+)?)$')
+
+# top memory suffixes are binary (KiB, MiB, GiB, ...). A bare number is KiB.
+_SIZE_TO_MIB = {
+    '': 1.0 / 1024.0,
+    'k': 1.0 / 1024.0,
+    'm': 1.0,
+    'g': 1024.0,
+    't': 1024.0 * 1024.0,
+    'p': 1024.0 * 1024.0 * 1024.0,
+}
+
 
 class SystemStats:
     """System statistics collector (read-only)."""
@@ -141,8 +176,34 @@ class SystemStats:
         return self.client.execute_on_all_firewalls(_get_system_data_single)
     
 
-    def parse_top_output(self, top_output: str) -> Dict[str, Any]:
-        """Parse top command output and extract key metrics."""
+    def parse_top_output(
+        self,
+        top_output: str,
+        top_processes: Optional[int] = None,
+        top_processes_hard_cap: Optional[int] = None,
+        min_cpu_percent: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Parse top command output and extract key metrics.
+
+        Summary fields (load, CPU, memory, tasks) are unchanged. When a process
+        table is present it is aggregated by command name and stored on
+        ``processes``. PID, user, and priority are dropped.
+
+        Args:
+            top_output: Raw ``show system resources`` text, or a dict wrapping it.
+            top_processes: How many commands to keep, ranked by resident memory.
+                Defaults to ``stats_collection.top_processes`` or 25.
+            top_processes_hard_cap: Extra room for hot, zombie, or D-state
+                commands beyond the RSS ranking. Defaults to
+                ``stats_collection.top_processes_hard_cap`` or 40.
+            min_cpu_percent: Summed ``%CPU`` at or above this keeps a command
+                even when it is outside the RSS ranking. Defaults to
+                ``stats_collection.min_cpu_percent`` or 1.0.
+
+        Returns:
+            Parsed summary metrics. Includes ``processes`` when a process
+            table header was found.
+        """
         if not top_output:
             return {}
         
@@ -245,7 +306,279 @@ class SystemStats:
                     # No swap configured or available
                     metrics['swap_usage_percent'] = 0.0
         
+        processes = self._parse_process_table(
+            lines,
+            top_processes=top_processes,
+            top_processes_hard_cap=top_processes_hard_cap,
+            min_cpu_percent=min_cpu_percent,
+        )
+        if processes is not None:
+            metrics['processes'] = processes
+        
         return metrics
+
+    def _process_series_limits(
+        self,
+        top_processes: Optional[int],
+        top_processes_hard_cap: Optional[int],
+        min_cpu_percent: Optional[float],
+    ) -> tuple:
+        """Resolve per-process cardinality limits from arguments or settings."""
+        if top_processes is None:
+            top_processes = settings.get('stats_collection.top_processes', DEFAULT_TOP_PROCESSES)
+        if top_processes_hard_cap is None:
+            top_processes_hard_cap = settings.get(
+                'stats_collection.top_processes_hard_cap',
+                DEFAULT_TOP_PROCESSES_HARD_CAP,
+            )
+        if min_cpu_percent is None:
+            min_cpu_percent = settings.get(
+                'stats_collection.min_cpu_percent',
+                DEFAULT_MIN_CPU_PERCENT,
+            )
+
+        try:
+            top_processes = int(top_processes)
+        except (TypeError, ValueError):
+            top_processes = DEFAULT_TOP_PROCESSES
+        try:
+            top_processes_hard_cap = int(top_processes_hard_cap)
+        except (TypeError, ValueError):
+            top_processes_hard_cap = DEFAULT_TOP_PROCESSES_HARD_CAP
+        try:
+            min_cpu_percent = float(min_cpu_percent)
+        except (TypeError, ValueError):
+            min_cpu_percent = DEFAULT_MIN_CPU_PERCENT
+
+        if top_processes < 1:
+            top_processes = DEFAULT_TOP_PROCESSES
+        if top_processes_hard_cap < top_processes:
+            top_processes_hard_cap = top_processes
+        return top_processes, top_processes_hard_cap, min_cpu_percent
+
+    def _parse_size_mib(self, value: str) -> float:
+        """Parse a top memory column into MiB.
+
+        Bare numbers and the ``k`` suffix are KiB. ``m``, ``g``, ``t``, and
+        ``p`` are binary multiples of that.
+        """
+        text = value.strip().rstrip('+')
+        match = _SIZE_RE.match(text)
+        if not match:
+            return 0.0
+        number = float(match.group(1))
+        suffix = (match.group(2) or '').lower()
+        return number * _SIZE_TO_MIB.get(suffix, 0.0)
+
+    def _parse_cpu_time_seconds(self, value: str) -> float:
+        """Parse top ``TIME+`` into seconds.
+
+        Accepted forms:
+        - ``mm:ss.ss`` and ``mmm:ss`` — the first field is minutes
+        - ``h:mm:ss`` — hours, minutes, seconds (one or more hour digits)
+        - ``d+h:mm:ss`` — days plus a clock time
+        """
+        text = value.strip()
+        days_match = _CPU_TIME_DAYS_RE.match(text)
+        if days_match:
+            days = int(days_match.group(1))
+            hours = int(days_match.group(2))
+            minutes = int(days_match.group(3))
+            seconds = float(days_match.group(4))
+            return days * 86400 + hours * 3600 + minutes * 60 + seconds
+
+        clock_match = _CPU_TIME_HMS_RE.match(text)
+        if clock_match:
+            hours = int(clock_match.group(1))
+            minutes = int(clock_match.group(2))
+            seconds = float(clock_match.group(3))
+            return hours * 3600 + minutes * 60 + seconds
+
+        minutes_match = _CPU_TIME_MS_RE.match(text)
+        if minutes_match:
+            minutes = int(minutes_match.group(1))
+            seconds = float(minutes_match.group(2))
+            return minutes * 60 + seconds
+
+        return 0.0
+
+    def _normalize_command(self, command: str) -> str:
+        """Collapse a top COMMAND value to a stable series name.
+
+        Kernel threads (bracketed names, and workers whose names embed an
+        instance id) share one series. Anything else keeps the executable
+        name, without arguments.
+        """
+        name = command.strip()
+        if not name or name.startswith('['):
+            return KERNEL_PROCESS_NAME if name.startswith('[') else ''
+
+        token = name.split()[0]
+        if token.startswith('[') or (token.endswith(']') and '[' in token):
+            return KERNEL_PROCESS_NAME
+
+        head = token.split('/', 1)[0]
+        if head in _KERNEL_COMM_PREFIXES:
+            return KERNEL_PROCESS_NAME
+
+        if '/' in token:
+            token = token.rsplit('/', 1)[-1]
+        return token
+
+    def _empty_process_bucket(self, name: str) -> Dict[str, Any]:
+        """Return a zeroed aggregate for one command name."""
+        return {
+            'process': name,
+            'rss_mib': 0.0,
+            'mem_percent': 0.0,
+            'cpu_percent': 0.0,
+            'cpu_time_seconds': 0.0,
+            'virt_mib': 0.0,
+            'process_count': 0,
+            'running_count': 0,
+            'zombie_count': 0,
+            'uninterruptible_count': 0,
+        }
+
+    def _add_process_sample(self, bucket: Dict[str, Any], sample: Dict[str, Any]) -> None:
+        """Add one process row, or one aggregate, into a bucket."""
+        bucket['rss_mib'] += sample['rss_mib']
+        bucket['mem_percent'] += sample['mem_percent']
+        bucket['cpu_percent'] += sample['cpu_percent']
+        bucket['cpu_time_seconds'] += sample['cpu_time_seconds']
+        bucket['virt_mib'] += sample['virt_mib']
+        bucket['process_count'] += sample.get('process_count', 1)
+        bucket['running_count'] += sample.get('running_count', 1 if sample.get('state') == 'R' else 0)
+        bucket['zombie_count'] += sample.get('zombie_count', 1 if sample.get('state') == 'Z' else 0)
+        bucket['uninterruptible_count'] += sample.get(
+            'uninterruptible_count',
+            1 if sample.get('state') == 'D' else 0,
+        )
+
+    def _round_process_bucket(self, bucket: Dict[str, Any]) -> Dict[str, Any]:
+        """Round gauge fields for stable output. Counts stay integers."""
+        for key in ('rss_mib', 'mem_percent', 'cpu_percent', 'cpu_time_seconds', 'virt_mib'):
+            bucket[key] = round(float(bucket[key]), 2)
+        return bucket
+
+    def _parse_process_row(self, line: str) -> Optional[Dict[str, Any]]:
+        """Parse one top process row. Returns None when the line is not a row."""
+        parts = line.split()
+        if len(parts) < 12 or not parts[0].isdigit():
+            return None
+
+        state = parts[7]
+        if not state or not state[0].isalpha():
+            return None
+
+        command = self._normalize_command(' '.join(parts[11:]))
+        if not command:
+            return None
+
+        try:
+            cpu_percent = float(parts[8])
+            mem_percent = float(parts[9])
+        except ValueError:
+            return None
+
+        return {
+            'process': command,
+            'state': state[0],
+            'rss_mib': self._parse_size_mib(parts[5]),
+            'virt_mib': self._parse_size_mib(parts[4]),
+            'cpu_percent': cpu_percent,
+            'mem_percent': mem_percent,
+            'cpu_time_seconds': self._parse_cpu_time_seconds(parts[10]),
+        }
+
+    def _aggregate_processes(
+        self,
+        rows: List[Dict[str, Any]],
+        top_processes: int,
+        hard_cap: int,
+        min_cpu_percent: float,
+    ) -> List[Dict[str, Any]]:
+        """Sum rows by command, then apply the RSS ranking and hard cap.
+
+        The top ``top_processes`` commands by resident memory are kept. Commands
+        outside that ranking are also kept when they are hot, zombie, or in
+        uninterruptible sleep, until ``hard_cap`` series. The rest roll into
+        ``_other`` so the kept rows still account for the whole table.
+        """
+        grouped: Dict[str, Dict[str, Any]] = {}
+        for row in rows:
+            bucket = grouped.get(row['process'])
+            if bucket is None:
+                bucket = self._empty_process_bucket(row['process'])
+                grouped[row['process']] = bucket
+            self._add_process_sample(bucket, row)
+
+        ranked = sorted(grouped.values(), key=lambda item: (-item['rss_mib'], item['process']))
+        kept: List[Dict[str, Any]] = []
+        kept_names = set()
+
+        for item in ranked:
+            if len(kept) >= top_processes:
+                break
+            kept.append(item)
+            kept_names.add(item['process'])
+
+        def keep_matching(predicate) -> None:
+            for item in ranked:
+                if len(kept) >= hard_cap:
+                    return
+                if item['process'] in kept_names or not predicate(item):
+                    continue
+                kept.append(item)
+                kept_names.add(item['process'])
+
+        # Stuck processes first, so a 0-RSS zombie is not crowded out by a
+        # merely warm command when the hard cap is tight.
+        keep_matching(lambda item: item['zombie_count'] > 0 or item['uninterruptible_count'] > 0)
+        keep_matching(lambda item: item['cpu_percent'] >= min_cpu_percent)
+
+        others = [item for item in ranked if item['process'] not in kept_names]
+        if others:
+            rolled = self._empty_process_bucket(OTHER_PROCESS_NAME)
+            for item in others:
+                self._add_process_sample(rolled, item)
+            kept.append(rolled)
+
+        named = [item for item in kept if item['process'] != OTHER_PROCESS_NAME]
+        named.sort(key=lambda item: (-item['rss_mib'], item['process']))
+        other = [item for item in kept if item['process'] == OTHER_PROCESS_NAME]
+        return [self._round_process_bucket(item) for item in named + other]
+
+    def _parse_process_table(
+        self,
+        lines: List[str],
+        top_processes: Optional[int] = None,
+        top_processes_hard_cap: Optional[int] = None,
+        min_cpu_percent: Optional[float] = None,
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Parse and cap the process table. None when top printed no table."""
+        header_index = None
+        for index, line in enumerate(lines):
+            if _PROCESS_HEADER_RE.match(line):
+                header_index = index
+                break
+        if header_index is None:
+            return None
+
+        rows = []
+        for line in lines[header_index + 1:]:
+            if not line.strip() or _PROCESS_HEADER_RE.match(line):
+                continue
+            row = self._parse_process_row(line)
+            if row is not None:
+                rows.append(row)
+
+        limit, hard_cap, min_cpu = self._process_series_limits(
+            top_processes,
+            top_processes_hard_cap,
+            min_cpu_percent,
+        )
+        return self._aggregate_processes(rows, limit, hard_cap, min_cpu)
 
     def parse_disk_usage(self, disk_data: Dict[str, Any]) -> Dict[str, Any]:
         """Parse disk usage data."""

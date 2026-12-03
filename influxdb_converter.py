@@ -7,7 +7,7 @@ statistics into InfluxDB line protocol format for time-series monitoring.
 
 Features:
 - Schema-driven design based on comprehensive data analysis
-- Support for all 43 measurements across 7 categories
+- Support for all 44 measurements across 7 categories
 - Smart fallback logic for routing table counts (2 additional fallback measurements)
 - Proper type handling and data conversions
 - Multi-firewall support with consistent tagging
@@ -234,7 +234,7 @@ class DataConverter:
 
 
 class SystemConverter(DataConverter):
-    """Converter for system module (14 measurements)."""
+    """Converter for system module (15 measurements)."""
     
     def convert(self, hostname: str, data: Dict[str, Any]) -> List[str]:
         """Convert system module data to InfluxDB line protocol."""
@@ -321,6 +321,10 @@ class SystemConverter(DataConverter):
             line = self._convert_masterkey(hostname, data['masterkey'])
             if line:
                 lines.append(line)
+
+        # 15. Per-process CPU and memory (one line per aggregated command)
+        if 'resource_usage' in data:
+            lines.extend(self._convert_processes(hostname, data['resource_usage']))
         
         self.stats['lines_generated'] += len(lines)
         return lines
@@ -489,6 +493,48 @@ class SystemConverter(DataConverter):
         }
         
         return InfluxDBLineProtocol.build_line('palo_alto_task_stats', tags, fields, self.timestamp)
+
+    def _convert_processes(self, hostname: str, resources: Dict) -> List[str]:
+        """Convert per-process CPU and memory, one line per command name.
+
+        ``%CPU`` is top's Irix-style percentage (100 means one CPU) and is not
+        on the same scale as ``palo_alto_cpu_usage``. ``cpu_time_seconds`` is
+        cumulative and is the better series to rate in Grafana.
+        """
+        processes = resources.get('processes') or []
+        if not isinstance(processes, list):
+            return []
+
+        lines = []
+        for proc in processes:
+            if not isinstance(proc, dict):
+                continue
+            name = proc.get('process')
+            if not name:
+                continue
+
+            tags = {
+                'hostname': hostname,
+                'process': str(name),
+            }
+            fields = {
+                'rss_mib': self.safe_float(proc.get('rss_mib'), 2),
+                'mem_percent': self.safe_float(proc.get('mem_percent'), 2),
+                'cpu_percent': self.safe_float(proc.get('cpu_percent'), 2),
+                'cpu_time_seconds': self.safe_float(proc.get('cpu_time_seconds'), 2),
+                'virt_mib': self.safe_float(proc.get('virt_mib'), 2),
+                'process_count': self.safe_int(proc.get('process_count')),
+                'running_count': self.safe_int(proc.get('running_count')),
+                'zombie_count': self.safe_int(proc.get('zombie_count')),
+                'uninterruptible_count': self.safe_int(proc.get('uninterruptible_count')),
+            }
+            line = InfluxDBLineProtocol.build_line(
+                'palo_alto_process', tags, fields, self.timestamp
+            )
+            if line:
+                lines.append(line)
+
+        return lines
     
     def _convert_disk_usage(self, hostname: str, disk_data: Dict) -> List[str]:
         """Convert disk usage metrics (one line per mount point)."""

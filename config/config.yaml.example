@@ -72,6 +72,14 @@ stats_collection:
     - vpn_tunnels
     - global_counters
   
+  # Per-process series from `show system resources` (top).
+  # Commands are aggregated by name. The top N by resident memory are kept,
+  # plus any command at or above min_cpu_percent or in state Z or D, up to the
+  # hard cap. Everything else rolls into one process=_other series.
+  top_processes: 25
+  top_processes_hard_cap: 40
+  min_cpu_percent: 1.0
+
   # Per-module granular control
   modules:
     network_interfaces:

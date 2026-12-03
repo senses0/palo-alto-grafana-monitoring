@@ -104,6 +104,80 @@ MiB Swap:   4000.0 total,   3999.7 free,      0.2 used.   5575.6 avail Mem"""
         assert 'tasks_total' in result
         assert 'cpu_user' in result
         assert 'memory_total_mib' in result
+        assert 'processes' not in result
+
+    @pytest.mark.unit
+    def test_parse_top_output_aggregates_processes(self, system_stats_fixture):
+        """Duplicate commands sum, kernel threads collapse, and units parse."""
+        top_output = """top - 12:26:55 up 6 days,  1:15,  0 users,  load average: 0.81, 0.91, 0.79
+Tasks: 247 total,   2 running, 244 sleeping,   0 stopped,   1 zombie
+%Cpu(s):  9.0 us, 16.4 sy,  9.0 ni, 62.7 id,  0.0 wa,  1.5 hi,  1.5 si,  0.0 st
+MiB Mem :  16030.8 total,    919.4 free,   5004.1 used,  10107.3 buff/cache
+MiB Swap:   4000.0 total,   3999.7 free,      0.2 used.   5575.6 avail Mem
+
+  PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM     TIME+ COMMAND
+ 1001 root      20   0  204800 102400  10240 S  10.0   5.0   1:23.45 pan_task
+ 1002 root      20   0    1.5g   512m   100m R  25.5   3.0  12:00.00 pan_task
+ 1003 root      20   0    4096   2048   1024 S   0.5   0.1   1:02:03 mgmtsrvr
+  201 root      20   0       0      0      0 S   0.2   0.0   1:00.00 [kworker/0:1]
+  202 root      20   0       0      0      0 S   0.1   0.0    123:45 kworker/u8:2
+  303 root      20   0    1024      0      0 Z   0.0   0.0   0:00.00 cli
+"""
+        result = system_stats_fixture.parse_top_output(top_output)
+        by_name = {item['process']: item for item in result['processes']}
+
+        pan_task = by_name['pan_task']
+        assert pan_task['process_count'] == 2
+        assert pan_task['running_count'] == 1
+        assert pan_task['rss_mib'] == 612.0
+        assert pan_task['virt_mib'] == 1736.0
+        assert pan_task['cpu_percent'] == 35.5
+        assert pan_task['mem_percent'] == 8.0
+        assert pan_task['cpu_time_seconds'] == 803.45
+
+        kernel = by_name['_kernel']
+        assert kernel['process_count'] == 2
+        assert kernel['cpu_percent'] == 0.3
+        assert kernel['cpu_time_seconds'] == 7485.0
+
+        assert by_name['mgmtsrvr']['cpu_time_seconds'] == 3723.0
+        assert by_name['mgmtsrvr']['rss_mib'] == 2.0
+        assert by_name['cli']['zombie_count'] == 1
+        assert by_name['cli']['rss_mib'] == 0.0
+        assert '_other' not in by_name
+        assert all('pid' not in item for item in result['processes'])
+
+    @pytest.mark.unit
+    def test_parse_top_output_caps_processes(self, system_stats_fixture):
+        """RSS ranking keeps a zombie, and a tiny idle command rolls into _other."""
+        top_output = """top - 12:26:55 up 6 days,  1:15,  0 users,  load average: 0.81, 0.91, 0.79
+Tasks: 247 total,   2 running, 244 sleeping,   0 stopped,   1 zombie
+%Cpu(s):  9.0 us, 16.4 sy,  9.0 ni, 62.7 id,  0.0 wa,  1.5 hi,  1.5 si,  0.0 st
+MiB Mem :  16030.8 total,    919.4 free,   5004.1 used,  10107.3 buff/cache
+MiB Swap:   4000.0 total,   3999.7 free,      0.2 used.   5575.6 avail Mem
+
+  PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM     TIME+ COMMAND
+ 1001 root      20   0  204800 102400  10240 S  40.0  10.0   1:00.00 pan_task
+ 1003 root      20   0    4096   2048   1024 S   0.0   0.1   0:01.00 mgmtsrvr
+  304 root      20   0     100     40     10 S   0.0   0.0   0:00.10 grep
+  305 root      20   0     200     80     10 D   0.0   0.0   0:05.00 logrcvr
+  303 root      20   0    1024      0      0 Z   0.0   0.0   0:00.00 cli
+"""
+        result = system_stats_fixture.parse_top_output(
+            top_output,
+            top_processes=1,
+            top_processes_hard_cap=4,
+            min_cpu_percent=1.0,
+        )
+        by_name = {item['process']: item for item in result['processes']}
+
+        assert set(by_name) == {'pan_task', 'logrcvr', 'cli', '_other'}
+        assert by_name['cli']['zombie_count'] == 1
+        assert by_name['cli']['rss_mib'] == 0.0
+        assert by_name['logrcvr']['uninterruptible_count'] == 1
+        other = by_name['_other']
+        assert other['process_count'] == 2
+        assert result['processes'][-1]['process'] == '_other'
     
     @pytest.mark.unit
     def test_parse_disk_space_string(self, system_stats_fixture):

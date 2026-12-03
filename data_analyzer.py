@@ -444,6 +444,49 @@ class ComprehensiveDataAnalyzer:
                 proposal.add_field('tasks_zombie', resources.get('tasks_zombie'), '', 'Zombie tasks')
                 
                 self.proposals.append(proposal)
+
+            # Per-process CPU and memory (aggregated by command name)
+            if 'resource_usage' in data:
+                resources = data['resource_usage']
+                processes = resources.get('processes') or []
+                example = processes[0] if processes else {
+                    'process': 'pan_task',
+                    'rss_mib': 512.5,
+                    'mem_percent': 3.2,
+                    'cpu_percent': 35.5,
+                    'cpu_time_seconds': 803.45,
+                    'virt_mib': 1736.0,
+                    'process_count': 2,
+                    'running_count': 1,
+                    'zombie_count': 0,
+                    'uninterruptible_count': 0,
+                }
+                proposal = InfluxDBSchemaProposal(
+                    'palo_alto_process',
+                    'Per-process CPU and memory aggregated by command name',
+                    'system'
+                )
+                proposal.cardinality = 'bounded medium'
+                proposal.data_points_per_collection = 41
+                proposal.add_tag('hostname', system.get('hostname'), 'Device hostname')
+                proposal.add_tag('process', example.get('process', 'pan_task'), 'top COMMAND name, or _kernel / _other')
+
+                proposal.add_field('rss_mib', example.get('rss_mib', 0), 'MiB', 'Summed resident memory')
+                proposal.add_field('mem_percent', example.get('mem_percent', 0), '%', 'Summed memory percent')
+                proposal.add_field('cpu_percent', example.get('cpu_percent', 0), '%', 'Summed CPU percent (Irix, 100 = one CPU)')
+                proposal.add_field('cpu_time_seconds', example.get('cpu_time_seconds', 0), 'seconds', 'Summed cumulative CPU time')
+                proposal.add_field('virt_mib', example.get('virt_mib', 0), 'MiB', 'Summed virtual memory')
+                proposal.add_field('process_count', example.get('process_count', 0), '', 'Number of processes with this command')
+                proposal.add_field('running_count', example.get('running_count', 0), '', 'Processes in state R')
+                proposal.add_field('zombie_count', example.get('zombie_count', 0), '', 'Processes in state Z')
+                proposal.add_field('uninterruptible_count', example.get('uninterruptible_count', 0), '', 'Processes in state D')
+
+                proposal.notes.append('Aggregated by COMMAND. PID, user, and priority are not tags')
+                proposal.notes.append('cpu_percent is top Irix mode and can exceed 100. Rate cpu_time_seconds for cores used')
+                proposal.notes.append('Kernel threads collapse to process=_kernel. Commands outside the cap roll into process=_other')
+                proposal.notes.append('At most 41 series per firewall (hard cap 40 plus _other)')
+                proposal.notes.append('top does not report per-process swap')
+                self.proposals.append(proposal)
             
             # Disk Usage (per mount point)
             if 'disk_usage' in data:

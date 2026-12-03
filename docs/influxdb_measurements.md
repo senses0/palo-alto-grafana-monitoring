@@ -1,14 +1,14 @@
 # InfluxDB Measurements Reference
 
-**Generated from Schema Version:** 1.6.0  
-**Total Measurements:** 43  
+**Generated from Schema Version:** 1.7.0  
+**Total Measurements:** 44  
 **Categories:** System, Environmental, Interfaces, Routing, Counters, GlobalProtect, VPN
 
 This document provides a comprehensive reference for all InfluxDB measurements created by the `influxdb_converter.py` tool. Each measurement is documented with its tags (dimensions for filtering) and fields (metrics to monitor).
 
 ## Table of Contents
 
-- [System Measurements (14)](#system-measurements)
+- [System Measurements (15)](#system-measurements)
   - [palo_alto_system_identity](#palo_alto_system_identity)
   - [palo_alto_system_uptime](#palo_alto_system_uptime)
   - [palo_alto_content_versions](#palo_alto_content_versions)
@@ -18,6 +18,7 @@ This document provides a comprehensive reference for all InfluxDB measurements c
   - [palo_alto_swap_usage](#palo_alto_swap_usage)
   - [palo_alto_load_average](#palo_alto_load_average)
   - [palo_alto_task_stats](#palo_alto_task_stats)
+  - [palo_alto_process](#palo_alto_process)
   - [palo_alto_disk_usage](#palo_alto_disk_usage)
   - [palo_alto_ha_status](#palo_alto_ha_status)
   - [palo_alto_masterkey](#palo_alto_masterkey)
@@ -354,6 +355,45 @@ System measurements provide insight into firewall health, performance, and resou
 #### Notes
 - Monitor for unusual spikes in task counts
 - Alert on persistent zombie processes
+
+---
+
+### palo_alto_process
+
+**Category:** System  
+**Description:** Per-process CPU and memory aggregated by command name  
+**Update Frequency:** Frequently (every collection)  
+**Cardinality:** Bounded medium  
+**Data Points per Collection:** Up to 41 (top commands by resident memory, plus hot or stuck commands, plus `_other`)
+
+#### Tags
+
+| Tag | Type | Example | Description |
+|-----|------|---------|-------------|
+| `hostname` | string | VM-D-FW01 | Device hostname |
+| `process` | string | pan_task | `top` COMMAND name. `_kernel` collapses kernel threads. `_other` is everything outside the cardinality cap |
+
+#### Fields
+
+| Field | Type | Unit | Example | Description |
+|-------|------|------|---------|-------------|
+| `rss_mib` | float | MiB | 612.0 | Summed resident memory. This is the memory metric |
+| `mem_percent` | float | % | 8.0 | Summed `%MEM` |
+| `cpu_percent` | float | % | 35.5 | Summed `%CPU`. Irix-style: 100 means one CPU, so this can exceed 100 and is not the same scale as `palo_alto_cpu_usage` |
+| `cpu_time_seconds` | float | seconds | 803.45 | Summed cumulative CPU time from `TIME+`. Rate this field for cores used |
+| `virt_mib` | float | MiB | 1736.0 | Summed virtual size. Not used for ranking |
+| `process_count` | integer | - | 2 | Processes sharing this command name |
+| `running_count` | integer | - | 1 | Processes in state `R` |
+| `zombie_count` | integer | - | 0 | Processes in state `Z` |
+| `uninterruptible_count` | integer | - | 0 | Processes in state `D` |
+
+#### Notes
+- Aggregated by COMMAND. PID, user, and priority are not stored. PIDs change across restarts and would unbounded the series
+- Shared memory (`SHR`) is not summed, because the same pages would be counted once per process
+- The default cap keeps the 25 commands with the most resident memory, then any command at or above 1% CPU or in state `Z` or `D`, up to 40 named series. The remainder is `process=_other`, so the rows still add up
+- Kernel threads such as `[kworker/0:1]` and `kworker/u8:2` share `process=_kernel`
+- `show system resources` does not report per-process swap or per-process disk IO
+- Knobs: `stats_collection.top_processes`, `stats_collection.top_processes_hard_cap`, `stats_collection.min_cpu_percent`
 
 ---
 
@@ -1678,10 +1718,11 @@ Many counter measurements include both cumulative counters and rate fields (e.g.
 
 - **Low**: Single data point per firewall
 - **Medium**: Multiple data points per firewall (e.g., one per interface or BGP peer)
+- **Bounded medium**: A capped set of series per firewall. `palo_alto_process` keeps at most 40 named commands plus `_other`
 - **High**: Many data points per firewall (rare in this schema)
 
 ---
 
-**Document Version:** 1.6.0  
-**Last Updated:** 2025-11-17  
+**Document Version:** 1.7.0  
+**Last Updated:** 2026-12-03  
 **Generated From:** influxdb_schema.json

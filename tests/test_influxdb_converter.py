@@ -443,6 +443,57 @@ class TestSystemConverter:
         for measurement in measurements:
             assert any(measurement in line for line in lines)
 
+    @pytest.mark.unit
+    def test_convert_processes(self):
+        """Per-process rows become one line per command, with no PID tag."""
+        converter = SystemConverter(timestamp=1_000_000_000)
+        lines = converter.convert('test-fw', {
+            'resource_usage': {
+                'processes': [
+                    {
+                        'process': 'pan_task',
+                        'rss_mib': 612.0,
+                        'mem_percent': 8.0,
+                        'cpu_percent': 35.5,
+                        'cpu_time_seconds': 803.45,
+                        'virt_mib': 1736.0,
+                        'process_count': 2,
+                        'running_count': 1,
+                        'zombie_count': 0,
+                        'uninterruptible_count': 0,
+                    },
+                    {
+                        'process': '_other',
+                        'rss_mib': 2.04,
+                        'mem_percent': 0.1,
+                        'cpu_percent': 0.0,
+                        'cpu_time_seconds': 1.0,
+                        'virt_mib': 4.0,
+                        'process_count': 2,
+                        'running_count': 0,
+                        'zombie_count': 0,
+                        'uninterruptible_count': 0,
+                    },
+                ]
+            }
+        })
+
+        proc_lines = [line for line in lines if line.startswith('palo_alto_process,')]
+        assert len(proc_lines) == 2
+
+        pan_task = next(line for line in proc_lines if 'process=pan_task' in line)
+        assert 'hostname=test-fw' in pan_task
+        assert 'rss_mib=612.0' in pan_task
+        assert 'cpu_percent=35.5' in pan_task
+        assert 'cpu_time_seconds=803.45' in pan_task
+        assert 'process_count=2i' in pan_task
+        assert 'zombie_count=0i' in pan_task
+        assert 'pid=' not in pan_task
+        assert proc_lines[0].endswith(' 1000000000')
+
+        other = next(line for line in proc_lines if 'process=_other' in line)
+        assert 'process_count=2i' in other
+
 
 class TestMasterKeyConversion:
     """Test cases for master key properties conversion."""

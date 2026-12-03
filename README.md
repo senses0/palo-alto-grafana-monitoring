@@ -277,7 +277,7 @@ Comprehensive architecture documentation is available in the [`docs/`](docs/) di
 ┌─────────────────────────────────────────────────────────────────┐
 │              InfluxDB Converter (Line Protocol)                 │
 │  - Transforms JSON to InfluxDB line protocol                    │
-│  - 43 measurements across 7 categories                          │
+│  - 44 measurements across 7 categories                          │
 │  - Proper tagging and field types                               │
 │  - Smart routing normalization (advanced/legacy)                │
 └────────────────────────┬────────────────────────────────────────┘
@@ -587,7 +587,7 @@ The schema JSON file serves as:
 ### InfluxDB Measurements Reference
 
 For comprehensive documentation of all InfluxDB measurements, tags, and fields, see:
-- **[InfluxDB Measurements Reference](docs/influxdb_measurements.md)** - Complete catalog of 43 measurements
+- **[InfluxDB Measurements Reference](docs/influxdb_measurements.md)** - Complete catalog of 44 measurements
   - Detailed tables for all tags and fields
   - Data types, units, and descriptions
   - Grafana query examples
@@ -709,7 +709,7 @@ firewall_overrides:
 
 ### System Module
 - **system_info**: System identity, network configuration, software versions
-- **resource_usage**: CPU, memory, load average, uptime, task statistics
+- **resource_usage**: CPU, memory, load average, uptime, task statistics, and per-process CPU and memory aggregated by command name
 - **disk_usage**: Disk space usage for all mount points
 - **ha_status**: High availability status and configuration
 - **environmental**: Thermal sensors, fan speeds, power supplies, power consumption
